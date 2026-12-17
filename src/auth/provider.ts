@@ -334,8 +334,16 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (requested.some((s) => !granted.includes(s))) {
       throw new InvalidScopeError('Requested scopes exceed the original grant');
     }
-    // Rotate: the old refresh token is single-use.
-    this.db.prepare('DELETE FROM tokens WHERE token_hash = ?').run(hash);
+    // Rotate, but keep the old refresh token alive for a short grace period. Deleting it at once means
+    // that if the response is lost, the client retries, or two requests refresh in parallel, the loser
+    // gets invalid_grant and the client (claude.ai, ChatGPT) drops the connector as "disconnected".
+    // The grace never extends a token's own expiry, and a replay does not push it out further.
+    const graceEnd = Date.now() + this.config.refreshTokenGraceSeconds * 1000;
+    if (this.config.refreshTokenGraceSeconds > 0 && graceEnd < row.expires_at) {
+      this.db.prepare('UPDATE tokens SET expires_at = ? WHERE token_hash = ?').run(graceEnd, hash);
+    } else if (this.config.refreshTokenGraceSeconds <= 0) {
+      this.db.prepare('DELETE FROM tokens WHERE token_hash = ?').run(hash);
+    }
     return this.issueTokens(client.client_id, requested, row.resource ?? undefined);
   }
 

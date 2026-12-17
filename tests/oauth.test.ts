@@ -103,12 +103,90 @@ describe('OwnerOAuthProvider', () => {
 
     const refreshed = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
     expect(refreshed.access_token).not.toBe(tokens.access_token);
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
-      /Invalid/,
-    );
     await expect(
       provider.exchangeRefreshToken(client, refreshed.refresh_token!, ['mcp:read', 'mcp:write']),
     ).rejects.toThrow(/exceed/);
+  });
+
+  describe('refresh token rotation grace (regression: connector drops as "disconnected")', () => {
+    afterEach(() => vi.useRealTimers());
+
+    async function connect(env: Record<string, string> = {}) {
+      const ctx = setup();
+      if (env.REFRESH_TOKEN_GRACE_SECONDS !== undefined) {
+        ctx.provider['config'].refreshTokenGraceSeconds = Number(env.REFRESH_TOKEN_GRACE_SECONDS);
+      }
+      const { requestId } = await startAuth(ctx.provider, ctx.client);
+      const ok = provider_approve(ctx.provider, requestId);
+      const code = new URL(ok).searchParams.get('code')!;
+      const tokens = await ctx.provider.exchangeAuthorizationCode(ctx.client, code);
+      return { ...ctx, tokens };
+    }
+    const provider_approve = (provider: OwnerOAuthProvider, requestId: string) =>
+      (
+        provider.handleConsent(
+          { request_id: requestId, password: 'correct-horse-battery', decision: 'approve' },
+          'ip',
+        ) as { location: string }
+      ).location;
+
+    it('lets a retried or parallel refresh with the just-rotated token still succeed', async () => {
+      const { provider, client, tokens } = await connect();
+      const [a, b] = await Promise.all([
+        provider.exchangeRefreshToken(client, tokens.refresh_token!),
+        provider.exchangeRefreshToken(client, tokens.refresh_token!),
+      ]);
+      // Both callers get a working pair, whichever one the client ends up keeping.
+      for (const t of [a, b]) {
+        expect((await provider.verifyAccessToken(t.access_token)).scopes).toEqual(['mcp:read']);
+        await expect(
+          provider.exchangeRefreshToken(client, t.refresh_token!),
+        ).resolves.toBeDefined();
+      }
+    });
+
+    it('stops accepting the old refresh token once the grace period is over', async () => {
+      vi.useFakeTimers();
+      const { provider, client, tokens } = await connect();
+      await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      vi.advanceTimersByTime(3600 * 1000 + 1000);
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
+        /Invalid/,
+      );
+    });
+
+    it('does not extend the grace period when the old token is replayed', async () => {
+      vi.useFakeTimers();
+      const { provider, client, tokens } = await connect();
+      await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      vi.advanceTimersByTime(40 * 60 * 1000);
+      await provider.exchangeRefreshToken(client, tokens.refresh_token!); // replay at 40 min
+      vi.advanceTimersByTime(21 * 60 * 1000); // 61 min after the first rotation
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
+        /Invalid/,
+      );
+    });
+
+    it('keeps strict single-use rotation when the grace period is 0', async () => {
+      const { provider, client, tokens } = await connect({ REFRESH_TOKEN_GRACE_SECONDS: '0' });
+      await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
+        /Invalid/,
+      );
+    });
+
+    it('never outlives the refresh token lifetime', async () => {
+      vi.useFakeTimers();
+      const { provider, client, tokens, db } = await connect();
+      db.prepare("UPDATE tokens SET expires_at = ? WHERE kind = 'refresh'").run(
+        Date.now() + 60 * 1000,
+      );
+      await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      vi.advanceTimersByTime(2 * 60 * 1000);
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
+        /Invalid/,
+      );
+    });
   });
 
   it('grants write when ticked on a read-write server, never on a read-only one', async () => {

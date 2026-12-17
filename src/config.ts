@@ -57,6 +57,7 @@ const envSchema = z.object({
   MCP_API_KEYS: optionalString,
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().default(30),
+  REFRESH_TOKEN_GRACE_SECONDS: z.coerce.number().int().min(0).default(3600),
 
   GOOGLE_AUTH_MODE: z.enum(['oauth', 'service_account']).default('oauth'),
   GOOGLE_CLIENT_ID: optionalString,
@@ -102,6 +103,8 @@ export interface Config {
   apiKeys: ApiKey[];
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
+  /** How long a refresh token that was just rotated keeps working (lost responses, parallel refreshes). */
+  refreshTokenGraceSeconds: number;
   google: {
     authMode: 'oauth' | 'service_account';
     clientId?: string;
@@ -222,6 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     apiKeys: parseApiKeys(e.MCP_API_KEYS),
     accessTokenTtlSeconds: e.ACCESS_TOKEN_TTL_SECONDS,
     refreshTokenTtlSeconds: e.REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60,
+    refreshTokenGraceSeconds: e.REFRESH_TOKEN_GRACE_SECONDS,
     google: {
       authMode: e.GOOGLE_AUTH_MODE,
       clientId: e.GOOGLE_CLIENT_ID,
